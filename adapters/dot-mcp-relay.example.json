@@ -1,0 +1,31 @@
+{
+  "schema": 1,
+  "enabled": false,
+  "status": "planning-placeholder-not-implemented-not-deployed",
+  "mode": "outbox-forwarder",
+  "relayBaseUrl": "https://relay.example.invalid/PRIVATE_PREFIX",
+  "adminTokenEnv": "DSH_DOT_RELAY_ADMIN_TOKEN",
+  "webhookSecretEnv": "DSH_DOT_RELAY_WEBHOOK_SECRET",
+  "source": "dsh-dot-bridge",
+  "eventType": "dsh.task.completion",
+  "idempotencyKeyField": "eventId",
+  "events": ["completed", "aborted", "failed", "interrupted", "ended"],
+  "ackLocalEvent": "after-relay-2xx",
+  "timeoutMs": 10000,
+  "retry": {
+    "maxAttempts": 5,
+    "baseDelayMs": 500,
+    "maxDelayMs": 30000,
+    "jitter": true,
+    "retryOn": [408, 429, 500, 502, 503, 504]
+  },
+  "tlsVerify": true,
+  "noRedirects": true,
+  "allowLocalTest": false,
+  "notes": [
+    "Placeholder only: this stage ships NO outbound relay client and this file is not read by the bridge plugin.",
+    "Never put real tokens, webhook secrets, private relay URLs, Dot workspace/user IDs, or callback URLs in this file; use environment/secret-store references.",
+    "A future forwarder requires separate owner review, real relay + custom MCP/OAuth + public callback deployment, and a real Dot-not-waiting acceptance test; see docs/DOT-WAKE-ADAPTER.md.",
+    "Server-side requirements for the reviewed MCP server include Idempotency-Key eventId, admin Bearer auth, separate MCP OAuth, signed job.created webhook, claim/fencing tokens, at-least-once webhook dedupe, public HTTPS callback allowlist and no redirects."
+  ]
+}
