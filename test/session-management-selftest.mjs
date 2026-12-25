@@ -36,7 +36,7 @@ const { apply, __test } = plugin
 const OWNER = 'synthetic-owner-label'
 const OTHER_OWNER = 'synthetic-other-owner'
 const SESSION_STORE_FILE = 'session-operations.json'
-const EXPECTED_BRIDGE_VERSION = '0.8.2-staged'
+const EXPECTED_BRIDGE_VERSION = '0.8.3-staged'
 
 const IDS = {
   alpha: 'session-sm-archive-alpha',

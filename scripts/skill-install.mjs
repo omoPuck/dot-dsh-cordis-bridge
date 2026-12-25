@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * Portable companion Skill installer (zero dependencies, no network, no live DSH/plugin changes).
- * Subcommands: install | upgrade | rollback | uninstall | status
+ * Subcommands: ensure | install | upgrade | rollback | uninstall | status
  * Target: <skill-root>/dsh-dot-bridge (default skill-root: $DSH_HOME/skills or ~/.dsh/skills).
  * Copies SKILL.md + references/ + client/dot-bridge.mjs, writes a manifest, and keeps one previous
  * install at <skill-root>/.dsh-dot-bridge.backup for rollback.
@@ -20,7 +20,7 @@ const SKILL_NAME = 'dsh-dot-bridge'
 const MANIFEST_FILE = '.dsh-dot-bridge-manifest.json'
 const DEFAULT_SOURCE = resolve(HERE, '..', 'skill', SKILL_NAME)
 const DEFAULT_CLIENT = resolve(HERE, '..', 'client', 'dot-bridge.mjs')
-const COMMANDS = new Set(['install', 'upgrade', 'rollback', 'uninstall', 'status'])
+const COMMANDS = new Set(['install', 'ensure', 'upgrade', 'rollback', 'uninstall', 'status'])
 const FLAG_VALUES = new Set(['skill-root', 'source', 'client'])
 const FLAG_BOOLEANS = new Set(['replace', 'purge-backup', 'help'])
 
@@ -252,6 +252,18 @@ function commandInstallOrUpgrade(command, flags, paths) {
   const targetExists = existsSync(paths.target)
   if (targetExists) {
     assertRealDirectory(paths.target, { label: 'existing Skill install' })
+    if (command === 'ensure') {
+      const { manifest } = verifyInstall(paths.target)
+      const files = listRegularFiles(DEFAULT_SOURCE).filter(rel => rel !== MANIFEST_FILE)
+      const expected = [...files, 'client/dot-bridge.mjs'].sort()
+      const installed = listRegularFiles(paths.target).filter(rel => rel !== MANIFEST_FILE)
+      const hashes = new Map(manifest.files.map(f => [f.path, f.sha256]))
+      if (JSON.stringify(installed) !== JSON.stringify(expected) || expected.length !== manifest.files.length
+          || expected.some(rel => hashes.get(rel) !== sha256File(rel === 'client/dot-bridge.mjs' ? DEFAULT_CLIENT : join(DEFAULT_SOURCE, rel)))) {
+        throw new InstallerError('TARGET_DIFFERS', 'existing Skill differs from this package. Review the upgrade separately.')
+      }
+      return { ok: true, command, changed: false, version: manifest.version }
+    }
     if (!isUpgrade && flags.replace !== true) {
       throw new InstallerError('TARGET_EXISTS', 'a Skill install already exists; use "upgrade" (or install --replace) to replace it', { target: paths.target })
     }
@@ -269,21 +281,21 @@ function commandInstallOrUpgrade(command, flags, paths) {
     renameSync(built.stage, paths.target)
     replaced = targetExists
   } catch (error) {
-    // Best-effort restore: put the previous install back and discard the stage.
+    // A failed rename may mean a concurrent install now owns the target.
     try {
-      if (existsSync(paths.target) && isInside(paths.skillRoot, paths.target)) rmSync(paths.target, { recursive: true, force: true })
-      if (backupMade && existsSync(paths.backup)) renameSync(paths.backup, paths.target)
+      if (backupMade && !existsSync(paths.target) && existsSync(paths.backup)) renameSync(paths.backup, paths.target)
     } catch { /* ignore restore failure; report original error */ }
     try { if (existsSync(built.stage)) rmSync(built.stage, { recursive: true, force: true }) } catch { /* ignore */ }
     throw error
   }
+  if (command === 'ensure') return { ok: true, command, changed: true, version: built.manifest.version }
   const verified = verifyInstall(paths.target)
   return {
     ok: true, command, skillName: SKILL_NAME, version: verified.manifest.version, clientVersion: verified.manifest.clientVersion,
     skillRoot: paths.skillRoot, installedPath: paths.target, replaced,
     backupPath: backupMade ? paths.backup : (isUpgrade && existsSync(paths.backup) ? paths.backup : null),
     files: verified.manifest.files.map((f) => f.path),
-    nextSteps: ['read references/INSTALL-ENABLE.md for explicit first-enable/manual-open steps', 'run discover, doctor, models with the installed client when the bridge plugin is active'],
+    nextSteps: ['read references/INSTALL-ENABLE.md for manual discovery and optional diagnostics'],
   }
 }
 
@@ -351,7 +363,7 @@ function help() {
   return [
     'Portable Skill installer (no network, no DSH/plugin config changes)',
     '',
-    'Usage: node scripts/skill-install.mjs <install|upgrade|rollback|uninstall|status> [options]',
+    'Usage: node scripts/skill-install.mjs <install|ensure|upgrade|rollback|uninstall|status> [options]',
     '',
     'Options:',
     '  --skill-root <dir>   Skill root (default: $DSH_HOME/skills, fallback ~/.dsh/skills)',
@@ -374,7 +386,7 @@ function main() {
   if (!COMMANDS.has(command)) throw new InstallerError('BAD_USAGE', `unknown command: ${command} (try --help)`)
   const paths = resolvePaths(flags)
   let value
-  if (command === 'install' || command === 'upgrade') value = commandInstallOrUpgrade(command, flags, paths)
+  if (command === 'install' || command === 'upgrade' || command === 'ensure') value = commandInstallOrUpgrade(command, flags, paths)
   else if (command === 'rollback') value = commandRollback(flags, paths)
   else if (command === 'uninstall') value = commandUninstall(flags, paths)
   else value = commandStatus(flags, paths)

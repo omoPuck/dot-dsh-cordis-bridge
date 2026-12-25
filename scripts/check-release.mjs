@@ -12,10 +12,7 @@ import { fileURLToPath } from 'node:url'
 const HERE = dirname(fileURLToPath(import.meta.url))
 const ROOT = resolve(HERE, '..')
 
-// Authoritative MIT release list. Mirrors release/RELEASE-MANIFEST.md. Evidence, release/, stage docs,
-// live scripts, and installed runtime files are intentionally excluded. All mock suites (baseline 116 tests,
-// 0.7 session-management 16 tests, and 0.8 heartbeat/stop + create-reconciliation tests) plus the isolated installer selftest are
-// included so the complete mock regression is reproducible from this list.
+// Verify the full source tree by default. --runtime omits development material from the install archive.
 export const RELEASE_FILES = [
   'README.md',
   'README.en.md',
@@ -32,10 +29,12 @@ export const RELEASE_FILES = [
   'skill/dsh-dot-bridge/scripts/dot-http.mjs',
   'scripts/skill-install.mjs',
   'scripts/check-release.mjs',
-  'scripts/relay-config-check.mjs',
+  'test/helpers/relay-config-check.mjs',
   'scripts/install.ps1',
+  'scripts/quick-install.ps1',
   'scripts/rollback.ps1',
   'test/install-selftest.ps1',
+  'test/quick-install-selftest.mjs',
   'test/mock-status-server.mjs',
   'test/selftest.mjs',
   'test/artifact-selftest.mjs',
@@ -54,13 +53,14 @@ export const RELEASE_FILES = [
   'test/helpers/session-mgmt-fake.mjs',
   'test/helpers/heartbeat-fake.mjs',
   'test/helpers/create-reconcile-fake.mjs',
-  'adapters/dot-mcp-relay.example.json',
-  'docs/DOT-WAKE-ADAPTER.md',
+  'test/helpers/disabled-relay.json',
   'docs/MULTI-HOST-PAIRING.md',
-  'docs/FIELD-ACCEPTANCE.md',
+  'docs/DEVELOPMENT.md',
   'docs/SESSION-MANAGEMENT.md',
   'docs/HEARTBEAT-AND-RECOVERY.md',
-]
+  'docs/INSTALL.md',
+  'docs/INSTALL.en.md',
+].filter(path => !process.argv.includes('--runtime') || (!path.startsWith('test/') && path !== 'docs/DEVELOPMENT.md'))
 
 const SKILL_REFERENCES = [
   'CLI-PROTOCOL.md', 'CONFIG.md', 'INSTALL-ENABLE.md', 'EXAMPLE-TASKS.md', 'RELAY-WAKE.md', 'SECURITY.md',
@@ -173,12 +173,15 @@ function main() {
   for (const cmd of skillCommands) {
     if (!new RegExp(`(?:^|[\\s\`|])${cmd.replace('-', '\\-')}(?:[\\s\`|]|$)`).test(protocolText)) findings.push({ code: 'CLI_CMD_UNDOCUMENTED', path: 'skill/dsh-dot-bridge/references/CLI-PROTOCOL.md', message: `command ${cmd} is not documented` })
   }
-  // Adapter placeholder must stay disabled/placeholder-only.
-  const adapter = JSON.parse(readFileSync(resolve(ROOT, 'adapters/dot-mcp-relay.example.json'), 'utf8'))
-  if (adapter.enabled !== false) findings.push({ code: 'ADAPTER_ENABLED', path: 'adapters/dot-mcp-relay.example.json', message: 'adapter placeholder must stay enabled:false; no relay forwarder is implemented/deployed' })
-  if (!String(adapter.relayBaseUrl).includes('.invalid/')) findings.push({ code: 'ADAPTER_REAL_URL', path: 'adapters/dot-mcp-relay.example.json', message: 'adapter relayBaseUrl must be a .invalid placeholder' })
-  for (const key of ['adminToken', 'webhookSecret', 'apiKey', 'password', 'token']) {
-    if (Object.prototype.hasOwnProperty.call(adapter, key)) findings.push({ code: 'ADAPTER_SECRET_FIELD', path: 'adapters/dot-mcp-relay.example.json', message: `secret field ${key} must not appear` })
+  const fixture = 'test/helpers/disabled-relay.json'
+  if (RELEASE_FILES.includes(fixture) && existsSync(resolve(ROOT, fixture))) {
+    const config = JSON.parse(readFileSync(resolve(ROOT, fixture), 'utf8'))
+    if (config.enabled !== false || !/^https:\/\/[a-z0-9.-]+\.invalid\//i.test(config.relayBaseUrl)) {
+      findings.push({ code: 'UNSAFE_FIXTURE', path: fixture, message: 'Use a disabled fixture with a .invalid destination.' })
+    }
+    for (const key of ['adminToken', 'webhookSecret', 'apiKey', 'password', 'token']) {
+      if (Object.hasOwn(config, key)) findings.push({ code: 'ADAPTER_SECRET_FIELD', path: fixture, message: `Remove secret field ${key}.` })
+    }
   }
   const manifestVersion = skillVersion
   const summary = {
@@ -188,7 +191,7 @@ function main() {
     excluded: ['evidence/', 'release/', 'PROGRESS.md', 'HANDOFF.md', 'scripts/live-test.ps1', 'local profiles/tokens/logs/host registries', 'original user photos', 'relay/upstream source'],
     findings,
     files,
-    note: 'Offline hygiene gate only. It does not publish, install, activate, or prove live acceptance. Owner must review remaining placeholders and LICENSE copyright before MIT publication.',
+    note: 'Offline file checks only. No installation, activation or publication.',
   }
   console.log(JSON.stringify(summary, null, 2))
   process.exitCode = findings.length === 0 ? 0 : 1

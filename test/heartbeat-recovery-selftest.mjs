@@ -298,7 +298,7 @@ async function heartbeatTests() {
       const { status, hb, protocol } = await hbOf(bridge)
       assert.equal(protocol, HB.protocol)
       assert.equal(status.heartbeatProtocol, HB.protocol)
-      assert.equal(status.bridgeVersion, '0.8.2-staged')
+      assert.equal(status.bridgeVersion, '0.8.3-staged')
       assert.ok(hb !== null && typeof hb === 'object', 'status.heartbeat snapshot must exist')
       assert.equal(hb.protocol, HB.protocol)
       for (const [key, value] of Object.entries(HB.defaults)) assert.equal(hb[key], value, `heartbeat.${key} default`)
@@ -444,7 +444,7 @@ async function heartbeatTests() {
   async function assertTimerTruth(bridge, { enabled, running, source, label }) {
     const status = await statusOf(bridge)
     const doctor = await doctorOf(bridge)
-    assert.equal(status.bridgeVersion, '0.8.2-staged', `${label}: bridgeVersion`)
+    assert.equal(status.bridgeVersion, '0.8.3-staged', `${label}: bridgeVersion`)
     assert.equal(status.heartbeat.enabled, enabled, `${label}: status.heartbeat.enabled`)
     assert.equal(status.heartbeat.timerRunning, running, `${label}: status.heartbeat.timerRunning`)
     assert.equal(status.heartbeat.timerSource, source, `${label}: status.heartbeat.timerSource`)

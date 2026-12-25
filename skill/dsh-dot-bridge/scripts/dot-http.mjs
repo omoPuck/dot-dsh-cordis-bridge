@@ -134,6 +134,7 @@ function main() {
 
   const payload = Buffer.from(JSON.stringify(body), 'utf8')
   const req = httpRequest({
+    agent: false,
     host: '127.0.0.1', port: endpoint.port, path: `/v1/${action}`, method: 'POST',
     headers: {
       'content-type': 'application/json', 'content-length': payload.length,

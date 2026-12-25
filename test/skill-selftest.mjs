@@ -22,7 +22,7 @@ const PLUGIN_PATH = resolve(ROOT, 'plugin', 'dsh-dot-bridge.mjs')
 const CLIENT_PATH = resolve(ROOT, 'client', 'dot-bridge.mjs')
 const INSTALLER = resolve(ROOT, 'scripts', 'skill-install.mjs')
 const RELEASE_CHECK = resolve(ROOT, 'scripts', 'check-release.mjs')
-const RELAY_CHECK = resolve(ROOT, 'scripts', 'relay-config-check.mjs')
+const RELAY_CHECK = resolve(ROOT, 'test', 'helpers', 'relay-config-check.mjs')
 const SKILL_SOURCE = resolve(ROOT, 'skill', 'dsh-dot-bridge')
 const REPORT_PATH = process.env.SKILL_EVIDENCE_OUT
 const plugin = await import(pathToFileURL(PLUGIN_PATH).href)
@@ -119,7 +119,7 @@ async function run() {
       assert.equal(installed.code, 0, installed.stderr || installed.stdout)
       assert.equal(installed.parsed.ok, true)
       assert.equal(installed.parsed.skillName, 'dsh-dot-bridge')
-      assert.equal(installed.parsed.version, '0.8.2-staged')
+      assert.equal(installed.parsed.version, '0.8.3-staged')
       assert.equal(installed.parsed.clientVersion, 5)
       assert.equal(installed.parsed.replaced, false)
       installedSkillDir = installed.parsed.installedPath
@@ -134,36 +134,36 @@ async function run() {
       assert.equal(bundledHash, installedClientHashExpected, 'installed client copy must equal canonical client')
       const manifest = JSON.parse(readFileSync(join(installedSkillDir, '.dsh-dot-bridge-manifest.json'), 'utf8'))
       assert.equal(manifest.skillName, 'dsh-dot-bridge')
-      assert.equal(manifest.version, '0.8.2-staged')
+      assert.equal(manifest.version, '0.8.3-staged')
       assert.equal(manifest.files.length, 9, 'manifest lists SKILL.md + 6 references + scripts/dot-http.mjs + client = 9 files (manifest itself is not listed)')
       // Second install without replace refuses and leaves install untouched.
       const dup = await runInstaller(['install'], env)
       assert.equal(dup.code, 1, dup.stdout)
       assert.equal(dup.parsed.error.code, 'TARGET_EXISTS')
       const status1 = await runInstaller(['status'], env)
-      assert.equal(status1.parsed.installed.version, '0.8.2-staged')
+      assert.equal(status1.parsed.installed.version, '0.8.3-staged')
       assert.equal(status1.parsed.availableForRollback, false)
       // Simulated newer release source: copy Skill, bump metadata version; upgrade keeps previous as backup.
       const sourceV2 = join(tmpRoot, 'skill-source-v2')
       cpSync(SKILL_SOURCE, sourceV2, { recursive: true })
       const skillMdPath = join(sourceV2, 'SKILL.md')
-      const skillMd = readFileSync(skillMdPath, 'utf8').replace('version: 0.8.2-staged', 'version: 0.8.3-staged')
+      const skillMd = readFileSync(skillMdPath, 'utf8').replace('version: 0.8.3-staged', 'version: 0.8.4-staged')
       writeFileSync(skillMdPath, skillMd, 'utf8')
       const upgraded = await runInstaller(['upgrade', '--source', sourceV2], env)
       assert.equal(upgraded.code, 0, upgraded.stderr || upgraded.stdout)
-      assert.equal(upgraded.parsed.version, '0.8.3-staged')
+      assert.equal(upgraded.parsed.version, '0.8.4-staged')
       assert.equal(upgraded.parsed.replaced, true)
       assert.ok(existsSync(upgraded.parsed.backupPath), 'previous install backup should exist')
-      assert.equal(JSON.parse(readFileSync(join(installedSkillDir, '.dsh-dot-bridge-manifest.json'), 'utf8')).version, '0.8.3-staged')
+      assert.equal(JSON.parse(readFileSync(join(installedSkillDir, '.dsh-dot-bridge-manifest.json'), 'utf8')).version, '0.8.4-staged')
       const status2 = await runInstaller(['status'], env)
-      assert.equal(status2.parsed.installed.version, '0.8.3-staged')
-      assert.equal(status2.parsed.backup.version, '0.8.2-staged')
+      assert.equal(status2.parsed.installed.version, '0.8.4-staged')
+      assert.equal(status2.parsed.backup.version, '0.8.3-staged')
       assert.equal(status2.parsed.availableForRollback, true)
       // Rollback restores previous install; second rollback has no backup.
       const rolled = await runInstaller(['rollback'], env)
       assert.equal(rolled.code, 0, rolled.stderr || rolled.stdout)
-      assert.equal(rolled.parsed.version, '0.8.2-staged')
-      assert.equal(JSON.parse(readFileSync(join(installedSkillDir, '.dsh-dot-bridge-manifest.json'), 'utf8')).version, '0.8.2-staged')
+      assert.equal(rolled.parsed.version, '0.8.3-staged')
+      assert.equal(JSON.parse(readFileSync(join(installedSkillDir, '.dsh-dot-bridge-manifest.json'), 'utf8')).version, '0.8.3-staged')
       assert.equal(existsSync(join(lifecycleHome, 'skills', '.dsh-dot-bridge.backup')), false)
       const rollbackAgain = await runInstaller(['rollback'], env)
       assert.equal(rollbackAgain.code, 1, rollbackAgain.stdout)
@@ -171,7 +171,7 @@ async function run() {
       // Upgrade again; default uninstall keeps backup; rollback restores it; purge removes both.
       const upgraded2 = await runInstaller(['upgrade', '--source', sourceV2], env)
       assert.equal(upgraded2.code, 0, upgraded2.stdout)
-      assert.equal(JSON.parse(readFileSync(join(installedSkillDir, '.dsh-dot-bridge-manifest.json'), 'utf8')).version, '0.8.3-staged')
+      assert.equal(JSON.parse(readFileSync(join(installedSkillDir, '.dsh-dot-bridge-manifest.json'), 'utf8')).version, '0.8.4-staged')
       const uninstalled = await runInstaller(['uninstall'], env)
       assert.equal(uninstalled.code, 0, uninstalled.stdout)
       assert.equal(uninstalled.parsed.removed, true)
@@ -179,7 +179,7 @@ async function run() {
       assert.equal(existsSync(installedSkillDir), false)
       const rolled2 = await runInstaller(['rollback'], env)
       assert.equal(rolled2.code, 0, rolled2.stdout)
-      assert.equal(rolled2.parsed.version, '0.8.2-staged')
+      assert.equal(rolled2.parsed.version, '0.8.3-staged')
       assert.ok(existsSync(join(installedSkillDir, 'SKILL.md')))
       assert.ok(existsSync(join(installedSkillDir, 'scripts', 'dot-http.mjs')), 'scripts/dot-http.mjs must be bundled with the Skill')
       const uninstalled2 = await runInstaller(['uninstall', '--purge-backup'], env)
@@ -196,7 +196,7 @@ async function run() {
       // The clean profile contains only the skills root; no DSH profile/bridge data/plugin was created.
       const topLevel = readdirSync(lifecycleHome).sort()
       assert.deepEqual(topLevel, ['skills'], 'Skill installer must only create the skills root in a clean profile')
-      return 'install 0.8.2 -> refuse duplicate -> upgrade 0.8.3 (backup 0.8.2) -> rollback 0.8.2 -> upgrade -> uninstall keeps backup -> rollback -> purge; only skills root created'
+      return 'duplicate refused, upgrade and rollback verified, only the skills root created'
     })
 
     await test('Skill docs integrity and command accuracy: frontmatter, references, real CLI commands, no auto-tool/wake claims, placeholders only', async () => {
@@ -211,14 +211,14 @@ async function run() {
       assert.match(skillText, /^---\r?\n/)
       assert.match(skillText, /^name:\s*dsh-dot-bridge\s*$/m)
       assert.match(skillText, /^description:\s*.+/m)
-      assert.match(skillText, /^\s+version:\s*0\.8\.2-staged\s*$/m)
+      assert.match(skillText, /^\s+version:\s*0\.8\.3-staged\s*$/m)
       for (const ref of ['CLI-PROTOCOL.md', 'CONFIG.md', 'INSTALL-ENABLE.md', 'EXAMPLE-TASKS.md', 'RELAY-WAKE.md', 'SECURITY.md']) {
         assert.ok(skillText.includes(`references/${ref}`), `SKILL.md must link references/${ref}`)
         assert.ok(existsSync(join(skillDir, 'references', ref)))
       }
-      assert.match(skillText, /Not automatic/i)
-      assert.match(skillText, /Runtime listener, not offline wake/i)
-      assert.match(skillText, /does not prove that Dot/i)
+      assert.match(skillText, /Dot may need the installed Skill path/i)
+      assert.match(skillText, /connected client can read local messages/i)
+      assert.match(skillText, /None of these starts an offline client or wakes a phone/i)
       assert.match(skillText, /never.*install|never install/i)
       const help = await runClient(skillClient, ['--help'], env)
       assert.equal(help.code, 0, help.stderr || help.stdout)
@@ -245,7 +245,7 @@ async function run() {
       assert.equal(relay.parsed.relayClientImplemented, false)
       assert.equal(relay.parsed.deployed, false)
       assert.equal(relay.parsed.enabled, false)
-      const adapter = JSON.parse(readFileSync(resolve(ROOT, 'adapters', 'dot-mcp-relay.example.json'), 'utf8'))
+      const adapter = JSON.parse(readFileSync(resolve(ROOT, 'test', 'helpers', 'disabled-relay.json'), 'utf8'))
       assert.equal(adapter.enabled, false)
       assert.ok(adapter.relayBaseUrl.includes('.invalid/'))
       assert.equal(JSON.stringify(adapter).includes('DSH_DOT_RELAY_ADMIN_TOKEN'), true)
@@ -255,11 +255,32 @@ async function run() {
       assert.equal(check.parsed.ok, true, JSON.stringify(check.parsed.findings))
       assert.equal(check.parsed.findings.length, 0)
       assert.ok(check.parsed.filesCount >= 43, `release list has ${check.parsed.filesCount} files; expected all mock suites + independent edges + verify-history regression + installer`)
-      assert.equal(check.parsed.releaseVersion, '0.8.2-staged')
-      assert.equal(check.parsed.skillVersion, '0.8.2-staged')
+      assert.equal(check.parsed.releaseVersion, '0.8.3-staged')
+      assert.equal(check.parsed.skillVersion, '0.8.3-staged')
       assert.equal(check.parsed.clientVersion, 5)
       const listed = new Set(check.parsed.files.map((f) => f.path))
-      for (const must of ['README.md', 'README.en.md', 'LICENSE', 'plugin/dsh-dot-bridge.mjs', 'client/dot-bridge.mjs', 'skill/dsh-dot-bridge/SKILL.md', 'skill/dsh-dot-bridge/scripts/dot-http.mjs', 'scripts/skill-install.mjs', 'scripts/check-release.mjs', 'adapters/dot-mcp-relay.example.json', 'docs/DOT-WAKE-ADAPTER.md', 'docs/MULTI-HOST-PAIRING.md', 'docs/FIELD-ACCEPTANCE.md', 'docs/SESSION-MANAGEMENT.md', 'docs/HEARTBEAT-AND-RECOVERY.md', 'test/selftest.mjs', 'test/artifact-selftest.mjs', 'test/control-selftest.mjs', 'test/concurrency-selftest.mjs', 'test/model-selftest.mjs', 'test/completion-selftest.mjs', 'test/skill-selftest.mjs', 'test/field-regression-selftest.mjs', 'test/session-management-selftest.mjs', 'test/heartbeat-recovery-selftest.mjs', 'test/create-reconciliation-selftest.mjs', 'test/install-selftest.ps1', 'test/helpers/native-fake.mjs', 'test/helpers/session-mgmt-fake.mjs', 'test/helpers/heartbeat-fake.mjs', 'test/helpers/create-reconcile-fake.mjs', 'test/independent-edges.mjs', 'test/verify-history-regression.mjs']) {
+      const runtime = await runNode(RELEASE_CHECK, ['--runtime'], { timeoutMs: 15_000 })
+      assert.equal(runtime.code, 0)
+      assert.deepEqual(runtime.parsed.files.map(f => f.path), [...listed].filter(path => !path.startsWith('test/') && path !== 'docs/DEVELOPMENT.md'))
+      assert.ok(listed.has('scripts/quick-install.ps1') && listed.has('test/quick-install-selftest.mjs'))
+      for (const stem of ['README', 'docs/INSTALL']) {
+        const [zh, en] = ['.md','.en.md'].map(suffix => {
+          const file = stem + suffix
+          assert.ok(listed.has(file))
+          const text = readFileSync(resolve(ROOT, file), 'utf8').replaceAll('\r\n','\n')
+          if (stem === 'README') {
+            assert.match(text.split('\n').slice(0, 12).join('\n'), /Codex[^]*?> .*https:\/\/github\.com\/omoPuck\/dot-dsh-cordis-bridge .*README/)
+            assert.ok(text.includes('/releases/download/v0.8.3/dot-dsh-bridge-0.8.3.zip'))
+            assert.match(text, /quick-install\.ps1 -Project/)
+            assert.match(text, /LOCAL_READY/)
+          }
+          assert.doesNotMatch(text, /dot-dsh-demo|Bridge check|BRIDGE_OK|FIELD-ACCEPTANCE|DOT-WAKE-ADAPTER/)
+          return text
+        })
+        assert.equal(zh.split('\n').length,en.split('\n').length)
+        assert.deepEqual(zh.match(/\x60\x60\x60powershell[^]*?\x60\x60\x60/g),en.match(/\x60\x60\x60powershell[^]*?\x60\x60\x60/g))
+      }
+      for (const must of ['README.md', 'README.en.md', 'LICENSE', 'plugin/dsh-dot-bridge.mjs', 'client/dot-bridge.mjs', 'skill/dsh-dot-bridge/SKILL.md', 'skill/dsh-dot-bridge/scripts/dot-http.mjs', 'scripts/skill-install.mjs', 'scripts/check-release.mjs', 'test/helpers/disabled-relay.json', 'test/helpers/relay-config-check.mjs', 'docs/MULTI-HOST-PAIRING.md', 'docs/DEVELOPMENT.md', 'docs/SESSION-MANAGEMENT.md', 'docs/HEARTBEAT-AND-RECOVERY.md', 'test/selftest.mjs', 'test/artifact-selftest.mjs', 'test/control-selftest.mjs', 'test/concurrency-selftest.mjs', 'test/model-selftest.mjs', 'test/completion-selftest.mjs', 'test/skill-selftest.mjs', 'test/field-regression-selftest.mjs', 'test/session-management-selftest.mjs', 'test/heartbeat-recovery-selftest.mjs', 'test/create-reconciliation-selftest.mjs', 'test/install-selftest.ps1', 'test/helpers/native-fake.mjs', 'test/helpers/session-mgmt-fake.mjs', 'test/helpers/heartbeat-fake.mjs', 'test/helpers/create-reconcile-fake.mjs', 'test/independent-edges.mjs', 'test/verify-history-regression.mjs']) {
         assert.equal(listed.has(must), true, `release list must include ${must}`)
       }
       for (const rel of listed) {
@@ -268,7 +289,7 @@ async function run() {
         assert.equal(rel === 'PROGRESS.md' || rel === 'HANDOFF.md', false)
         assert.equal(/\.log$/i.test(rel), false)
       }
-      return `release gate ok: ${check.parsed.filesCount} files / ${check.parsed.totalBytes} bytes; full mock regression (baseline 132 + 0.8 heartbeat/recovery) + installer selftest reproducible from allowlist; adapter validator ok (enabled:false, no network); generic scanner self-tests pass; no private IDs/session literals/logs/evidence in release list`
+      return 'Release files, versions and offline fixture verified'
     })
 
     await test('clean-profile synthetic demo: installed Skill client discover/doctor/models/create(model)/send/request/select-model/subscribe/ack/dispatch on loopback mock; no token printed; no Dot wake claim', async () => {
@@ -319,7 +340,7 @@ async function run() {
         const httpStatus = await runNode(dotHttp, ['status'], { env })
         assert.equal(httpStatus.code, 0, httpStatus.stderr || httpStatus.stdout)
         assert.equal(httpStatus.parsed.ok, true)
-        assert.equal(httpStatus.parsed.bridgeVersion, '0.8.2-staged')
+        assert.equal(httpStatus.parsed.bridgeVersion, '0.8.3-staged')
         assert.equal(httpStatus.parsed.hostInfo.hostId.startsWith('host-'), true)
         assert.equal(httpStatus.stdout.includes(token), false, 'dot-http must never print token')
         const httpMsgs = await runNode(dotHttp, ['messages', '--body', '{"waitSeconds":0}'], { env })

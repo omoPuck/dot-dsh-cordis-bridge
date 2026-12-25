@@ -312,6 +312,7 @@ function callBridge(connection, action, body, timeoutMs) {
     }
 
     const req = httpRequest({
+      agent: false,
       host: '127.0.0.1',
       port: connection.port,
       path: `/v1/${action}`,

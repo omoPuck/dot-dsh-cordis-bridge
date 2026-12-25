@@ -10,10 +10,11 @@ const source=path.resolve(here,'..')
 const expectPatched=true
 const sha=b=>createHash('sha256').update(b).digest('hex')
 const fixtures=fs.mkdtempSync(path.join(os.tmpdir(),'dsh-forward-082-'))
-const output={target:expectPatched?'independent 0.8.2 candidate':'unchanged 0.8.1',tests:{}}
+const output={target:expectPatched?'independent 0.8.3 candidate':'unchanged 0.8.1',tests:{}}
 const evidence=output.tests
 function snapshot(rel,pin){
- const txt=fs.readFileSync(path.join(source,rel))
+ // Pins cover Git blob bytes independent of Windows checkout line endings.
+ const txt=fs.readFileSync(path.join(source,rel),'utf8').replaceAll('\r\n','\n')
  assert.equal(sha(txt),pin)
  const p=path.join(fixtures,path.basename(rel));fs.writeFileSync(p,txt,{flag:'wx'})
  return pathToFileURL(p)
@@ -36,7 +37,7 @@ async function held(b,c,cwd){
  return {s,req}
 }
 async function main(){
- const url=snapshot('plugin/dsh-dot-bridge.mjs','bc5eaca0a6b941dcc203d82b99647f98'+'46d7706a605f5b36e7e8a0501d81f8e4')
+ const url=snapshot('plugin/dsh-dot-bridge.mjs','b3836ac899e6b78386cabd508f275d07'+'af7fb936e837cd8cb6ac4b394e1e011a')
  plugin=await import(url)
  h=await import(snapshot('test/helpers/heartbeat-fake.mjs','367bc7c22ce8ea08890ee1f80e14c596'+'1fc4558948bb1c5f80c9894db57a5eb3'))
  makeCreate=(await import(snapshot('test/helpers/create-reconcile-fake.mjs','647f6bac100fb03765369842893373c0'+'4c30b9e10c3cea42120ffd9a3e6a0e87'))).createCreateFake

@@ -1,53 +1,14 @@
-﻿#requires -Version 5.1
+#requires -Version 5.1
 <#
 .SYNOPSIS
-  把 dsh-dot-bridge 插件安装/升级进桌面 DSH 的 profile（默认 DRY RUN）。
-
+  Preview a manual deployment. For one authorized project use quick-install.ps1.
 .DESCRIPTION
-  默认只打印将要做什么，不改任何文件、不创建数据目录。传入 -Activate 才会按以下严格顺序执行：
-
-    0) 校验显式授权根（-AllowedWorkspaceRoots / -AllowedOutputRoots / -AllowedInputRoots）与显式保护名单：
-       - 激活时至少需要一个允许的 workspace root（否则 fail closed）；
-       - 根必须是已存在的真实目录，且路径上不能有 symlink/reparse point；
-       - 拒绝磁盘根、用户主目录、临时目录（及其祖先）、.dsh 数据/配置目录、系统目录、AppData；
-         允许项目子目录（如 Documents 下的项目目录或临时目录下的测试项目目录）。
-       - -DenySessionIds / -DenyTitles 是 owner 显式给出的保护名单（默认空，不写死任何个人/设备 ID；
-         例如用于保护正在运行的受保护会话）；写入受管理 config 的 denySessionIds / denyTitles；
-         命中名单的 target/control/create/artifact 请求返回 403 TARGET_DENIED。
-       - 生成受管理 patch 块里的 config（allowedWorkspaceRoots / allowedOutputRoots /
-         allowedInputRoots / denySessionIds / denyTitles / allowWorkspaceCreation）；空列表 = fail closed/不保护。
-    1) 数据目录预检（在任何 live 配置改动 / token 创建之前）：
-       - 创建/检查 <DataDir>，拒绝 symlink / reparse point；
-       - 用 icacls 关闭继承并只授予：当前用户 SID、Administrators (S-1-5-32-544)、
-         SYSTEM (S-1-5-18) 的 (OI)(CI)F，检查每条 icacls 的退出码；
-       - 用 Get-Acl 逐条验证：继承已关闭、ACL 里只有上述三个 SID、全部 Allow/FullControl/非继承；
-         无法证明没有非预期主体时立即失败关闭（throw，绝不继续改 live 配置）；
-       - 写出 acl-preflight.json 预检证明（插件启动时只认可该证明，否则 fail closed，
-         既不创建 token 也不启动监听）。
-    2) 只有预检全部通过后，才复制插件文件并写入 cordis.patch.yml 的受管理块（先备份）：
-       - 全新安装：追加受管理块；
-       - 重复升级：若受管理块与期望 config 不同，则原位替换并备份；插件内容不同时需 -Force
-         并备份旧 index.mjs；相同内容/相同块不重写（幂等）。
-    3) 等待 endpoint.json 出现（不重启/不停止桌面 DSH）。
-    4) 只读版本探活：通过 127.0.0.1 + 同数据目录 token 调 /v1/status，校验 bridge 身份、
-       bridgeVersion、controlProtocol >= ExpectedControlProtocol、controlEnabled=true。
-       探活失败退出 11（不回滚/不重启；由 owner 决定）。
-    5) 现场回归保护：若探活成功但运行中模块的 bridgeVersion 与源插件 BRIDGE_VERSION 不一致，
-       退出 12（RESTART REQUIRED / NOT EFFECTIVE YET）。安装文件写入/复制不等于运行中模块已更新；
-       旧模块仍可能继续监听旧端点。安装器绝不自动重启/停止/回滚，owner 需在安全时间显式重启 DSH，
-       再用相同参数重跑本脚本做只读探活；回滚同样需要显式重启/重载后才真正生效。
-
-  退出码：0 已验证激活（含运行中模块==源版本，或 dry-run）；10 endpoint 未出现（未热加载/需重启）；
-        11 endpoint 存在但版本探活失败（显式 ExpectedControlProtocol/ExpectedBridgeVersion 不匹配等）；
-        12 安装文件已写但运行中模块仍是旧版本（需显式重启 DSH；当前未生效）。
-
-  没有禁用 ACL 加固的参数（不存在 -HardenAcl 旁路）。
-
-  不会重启/停止正在运行的桌面 DSH，不会改动其它插件、会话日志、受保护会话或任何 DSH 设置。
-  经验证：即使 profile 声明 patchReload=live，覆盖 index.mjs 后旧模块仍可能继续运行（换版本化文件名也
-  不能保证热加载）；因此把“安装文件写入”与“运行中模块已生效”严格区分。
-  本脚本只写受管理块内的 config；不会修改/覆盖其它插件条目。
-
+  Manual activation requires -Activate and explicit roots. Preserve all prior grants and
+  deny lists on upgrade. -Force replaces a changed plugin after backup. A manual profile
+  without sessionScopeId does not automatically protect existing sessions.
+  ACL verification precedes activation. No process is stopped or restarted.
+  Exit 10 or 12 means activation is pending. On exit 11 a manual deployment remains
+  in place. The quick entry reverts only its own changes. See docs/INSTALL.en.md.
 .EXAMPLE
   pwsh -File .\scripts\install.ps1 -AllowedWorkspaceRoots 'D:\projects\my-workspace'
   pwsh -File .\scripts\install.ps1 -Activate -AllowedWorkspaceRoots 'D:\projects\my-workspace' -AllowedOutputRoots 'D:\projects\my-workspace\out' -DenySessionIds '<session-id-to-protect>' -DenyTitles '<exact-title-to-protect>'
@@ -58,6 +19,7 @@
 param(
   [switch]$Activate,
   [switch]$Force,
+  [string]$QuickNode = '',
   [string]$ProfileDir = (Join-Path $env:USERPROFILE '.dsh\profiles\desktop'),
   [string]$DataDir = (Join-Path $env:USERPROFILE '.dsh\data\dot-dsh-bridge'),
   [string]$Workspace = '',
@@ -73,6 +35,8 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+$quick = $QuickNode -ne ''
+$scopeId = ''
 if ([string]::IsNullOrWhiteSpace($Workspace)) { $Workspace = Split-Path -Parent $PSScriptRoot }
 
 $sourcePlugin = Join-Path $Workspace 'plugin\dsh-dot-bridge.mjs'
@@ -140,6 +104,10 @@ function Resolve-AuthorizedRoots {
     if ($trim -eq '') { throw "$Label root must not be empty" }
     if ([regex]::IsMatch($trim, '[\x00-\x1F]')) { throw "$Label root contains control characters" }
     $full = [System.IO.Path]::GetFullPath($trim)
+    # Trimming the separator first turns a drive root into a drive-relative path.
+    if ($full.TrimEnd('\') -eq [IO.Path]::GetPathRoot($full).TrimEnd('\')) {
+      throw "$Label root must not be a filesystem/drive root"
+    }
     if (-not (Test-Path -LiteralPath $full -PathType Container)) {
       throw "$Label root not found or not a directory: $full"
     }
@@ -269,6 +237,10 @@ function New-ManagedPatchBlock {
   $lines.Add('    - id: dsh-dot-bridge')
   $lines.Add('      name: ./plugins/dsh-dot-bridge/index.mjs')
   $lines.Add('      config:')
+  if ($quick) {
+    $lines.Add('        sessionScopeId: ' + (ConvertTo-YamlSingleQuoted $scopeId))
+    $lines.Add('        dataDir: ' + (ConvertTo-YamlSingleQuoted $DataDir))
+  }
   $groups = @(
     @{ Key = 'allowedWorkspaceRoots'; Values = $WorkspaceRoots },
     @{ Key = 'allowedOutputRoots'; Values = $OutputRoots },
@@ -312,23 +284,21 @@ function Invoke-DataDirAclPreflight {
   $allowedSids = @($userSid, 'S-1-5-18', 'S-1-5-32-544')
 
   Write-Host "data dir           : $resolvedDataDir"
-  Write-Host "current user SID   : $userSid"
   Write-Host 'allowed ACL SIDs   : current user, S-1-5-18 (SYSTEM), S-1-5-32-544 (Administrators)'
 
-  # 先 /reset 回到继承默认，再 /inheritance:r 去掉继承并只授予三个 SID，避免旧显式 ACE 残留。
-  $reset = Invoke-Icacls @($resolvedDataDir, '/reset')
-  if ($reset.Code -ne 0) {
-    throw "icacls /reset failed (exit $($reset.Code)); refusing to modify live config: $($reset.Text)"
-  }
+  # Never reset a populated directory to inherited permissions, even briefly.
+  $verifyOnly = $quick -and (Test-Path -LiteralPath $preflightFile -PathType Leaf)
   $grantArgs = @(
     $resolvedDataDir, '/inheritance:r', '/grant:r',
     "*${userSid}:(OI)(CI)F",
     '*S-1-5-18:(OI)(CI)F',
     '*S-1-5-32-544:(OI)(CI)F'
   )
-  $grant = Invoke-Icacls $grantArgs
-  if ($grant.Code -ne 0) {
-    throw "icacls /inheritance:r /grant:r failed (exit $($grant.Code)); refusing to modify live config: $($grant.Text)"
+  if (!$verifyOnly) {
+    $grant = Invoke-Icacls $grantArgs
+    if ($grant.Code -ne 0) {
+      throw "icacls /inheritance:r /grant:r failed (exit $($grant.Code)); refusing to modify live config: $($grant.Text)"
+    }
   }
 
   $acl = Get-Acl -LiteralPath $resolvedDataDir
@@ -345,8 +315,8 @@ function Invoke-DataDirAclPreflight {
     if ($rule.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow) {
       throw "data directory ACL contains a non-Allow entry for $sid; refusing to continue"
     }
-    if ($rule.IsInherited) {
-      throw "data directory ACL entry for $sid is inherited; refusing to continue"
+    if ($rule.IsInherited -or [int]$rule.InheritanceFlags -ne 3 -or [int]$rule.PropagationFlags -ne 0) {
+      throw "data directory ACL must explicitly cover files and subdirectories"
     }
     $rights = $rule.FileSystemRights.ToString()
     if ($rights -notmatch 'FullControl') {
@@ -366,6 +336,16 @@ function Invoke-DataDirAclPreflight {
     }
   }
 
+  if ($verifyOnly) {
+    $prior = Get-Content -LiteralPath $preflightFile -Raw | ConvertFrom-Json
+    if ($prior.schema -ne 1 -or $prior.bridge -ne 'dsh-dot-bridge' -or $prior.currentUserSid -ne $userSid -or
+        $prior.dataDir -ne $resolvedDataDir -or $prior.inheritanceDisabled -isnot [bool] -or !$prior.inheritanceDisabled -or
+        $prior.entries.Count -ne 3 -or (Compare-Object $allowedSids @($prior.entries.sid)) -or
+        @($prior.entries | Where-Object { $_.access -ne 'Allow' -or $_.inherited -ne $false -or $_.rights -ne 'FullControl' }).Count) {
+      throw 'Existing ACL preflight does not match this directory or user.'
+    }
+    return [pscustomobject]@{ DataDir = $resolvedDataDir; PreflightFile = $preflightFile }
+  }
   $preflight = [pscustomobject]@{
     schema = 1
     bridge = 'dsh-dot-bridge'
@@ -390,6 +370,35 @@ function Invoke-DataDirAclPreflight {
   }
   Write-Host "ACL preflight OK   : $preflightFile (3 allowed SIDs, inheritance disabled, FullControl)"
   return [pscustomobject]@{ DataDir = $resolvedDataDir; PreflightFile = $preflightFile; UserSid = $userSid }
+}
+
+function Invoke-LocalSkillInstall {
+  # Node may parse proxy URLs and print them before the first line of application code.
+  $info = [Diagnostics.ProcessStartInfo]::new($QuickNode)
+  $info.UseShellExecute = $false
+  $info.CreateNoWindow = $true
+  $info.RedirectStandardOutput = $true
+  $info.RedirectStandardError = $true
+  foreach ($key in 'HTTP_PROXY','HTTPS_PROXY','ALL_PROXY','NO_PROXY','NODE_USE_ENV_PROXY') {
+    [void]$info.Environment.Remove($key)
+  }
+  foreach ($arg in @((Join-Path $PSScriptRoot 'skill-install.mjs'),'ensure','--skill-root',$skillRoot)) {
+    $info.ArgumentList.Add($arg)
+  }
+  $child = [Diagnostics.Process]::Start($info)
+  try {
+    $stderr = $child.StandardError.ReadToEndAsync()
+    $json = $child.StandardOutput.ReadToEnd()
+    $child.WaitForExit()
+    if (!$json) { throw 'The local Node process could not start the Skill installer. Check Node settings.' }
+    $reply = $json | ConvertFrom-Json
+    if ($child.ExitCode -ne 0 -or $reply.ok -ne $true) {
+      throw "Skill refused ($($reply.error.code)). Preserve existing files and review docs/INSTALL.md."
+    }
+    return $reply
+  } finally {
+    $child.Dispose()
+  }
 }
 
 function Invoke-BridgeVersionProbe {
@@ -452,6 +461,7 @@ function Invoke-BridgeVersionProbe {
   $response = $null
   try {
     $request = [System.Net.HttpWebRequest]::Create($uri)
+    $request.Proxy = $null
     $request.Method = 'POST'
     $request.ContentType = 'application/json'
     $request.Accept = 'application/json'
@@ -491,7 +501,7 @@ function Invoke-BridgeVersionProbe {
     $result.Reason = 'response_not_json'
     return [pscustomobject]$result
   }
-  if ($null -eq $json -or $json.ok -ne $true -or $null -eq $json.value) {
+  if ($null -eq $json -or $json.ok -isnot [bool] -or !$json.ok -or $null -eq $json.value) {
     $result.Reason = 'status_not_ok'
     return [pscustomobject]$result
   }
@@ -508,8 +518,11 @@ function Invoke-BridgeVersionProbe {
     $result.Reason = 'control_protocol_mismatch'
     return [pscustomobject]$result
   }
-  if ($value.controlEnabled -ne $true) {
+  if ($value.controlEnabled -isnot [bool] -or !$value.controlEnabled) {
     $result.Reason = 'control_disabled'
+    if ($quick -and $value.localHealth -and !$value.localHealth.inspect) {
+      $result.Reason = 'control_disabled (missing sessionController.inspect or sessionQuery.observeSession)'
+    }
     return [pscustomobject]$result
   }
   if ([string]::IsNullOrWhiteSpace([string]$value.bridgeVersion)) {
@@ -520,11 +533,31 @@ function Invoke-BridgeVersionProbe {
     $result.Reason = 'bridge_version_mismatch'
     return [pscustomobject]$result
   }
+  if ($quick -and $value.bridgeVersion -ceq $sourceBridgeVersion) {
+    $health = $value.localHealth
+    if ($health.sessionScopeId -cne $scopeId -or $health.project -ne $workspaceRoots[0] -or $value.dataDir -ne $DataDir -or
+        $value.allowedWorkspaceRootCount -ne 1 -or $value.allowedOutputRootCount -ne 0 -or
+        $value.allowedInputRootCount -ne 0 -or $value.allowWorkspaceCreation -ne $false) {
+      $result.Reason = 'scope_mismatch'
+      return [pscustomobject]$result
+    }
+    if ($health.inspect -notin @('sessionController.inspect','sessionQuery.observeSession') -or
+        $health.create -isnot [bool] -or !$health.create -or $health.stores -isnot [bool] -or !$health.stores) {
+      $result.Reason = 'local_services_unavailable'
+      return [pscustomobject]$result
+    }
+    if ($health.catalog -notin @('sessionController.modelCatalog','modelController.catalog')) {
+      $result.Reason = 'model_catalog_api_unavailable'
+      return [pscustomobject]$result
+    }
+    Write-Host "Local APIs $($health.inspect), $($health.catalog). No model request."
+  }
   $result.Ok = $true
   $result.Reason = 'ok'
   return [pscustomobject]$result
 }
 
+if (!$quick) {
 Write-Section 'dsh-dot-bridge install/upgrade'
 Write-Host "mode          : $(if ($Activate) { 'ACTIVATE (live profile change)' } else { 'DRY RUN (no changes)' })"
 Write-Host "workspace     : $Workspace"
@@ -535,6 +568,7 @@ Write-Host "patch file    : $patchPath"
 Write-Host "data dir      : $DataDir"
 Write-Host 'ACL policy    : fail closed unless data dir ACL is exactly current-user/Administrators/SYSTEM'
 Write-Host 'config policy : explicit authorized roots only; empty lists fail closed; no home/tmp/system roots'
+}
 
 if (-not (Test-Path -LiteralPath $sourcePlugin -PathType Leaf)) {
   throw "plugin source not found: $sourcePlugin"
@@ -554,10 +588,10 @@ $outputRoots = @(Resolve-AuthorizedRoots -Roots $AllowedOutputRoots -Label 'allo
 $inputRoots = @(Resolve-AuthorizedRoots -Roots $AllowedInputRoots -Label 'allowedInputRoots')
 $denySessionIds = @(Resolve-DenyList -Values $DenySessionIds -Label 'denySessionIds')
 $denyTitles = @(Resolve-DenyList -Values $DenyTitles -Label 'denyTitles')
-$desiredBlock = New-ManagedPatchBlock -WorkspaceRoots $workspaceRoots -OutputRoots $outputRoots -InputRoots $inputRoots -DenySessionIds $denySessionIds -DenyTitles $denyTitles -CreateWorkspace ([bool]$AllowWorkspaceCreation)
 $sourcePluginText = [System.IO.File]::ReadAllText($sourcePlugin)
 $sourceVersionMatch = [regex]::Match($sourcePluginText, "BRIDGE_VERSION\s*=\s*'([^']+)'")
 $sourceBridgeVersion = if ($sourceVersionMatch.Success) { $sourceVersionMatch.Groups[1].Value } else { '' }
+if (!$sourceBridgeVersion) { throw 'Cannot determine source plugin version. Check package integrity.' }
 
 if ($Activate -and $workspaceRoots.Count -eq 0) {
   throw 'activation requires at least one explicit -AllowedWorkspaceRoots directory (fail closed; no implicit home/temp allowlist)'
@@ -567,6 +601,10 @@ if ($workspaceRoots.Count -eq 0) {
 }
 
 $patchText = [System.IO.File]::ReadAllText($patchPath)
+if ([regex]::Matches($patchText,[regex]::Escape($markerStart)).Count -gt 1 -or
+    [regex]::Matches($patchText,[regex]::Escape($markerEnd)).Count -gt 1) {
+  throw 'Duplicate bridge configuration. Review the desktop profile before changing it.'
+}
 $hasMarkerStart = $patchText.Contains($markerStart)
 $hasMarkerEnd = $patchText.Contains($markerEnd)
 if ($hasMarkerEnd -and -not $hasMarkerStart) {
@@ -577,10 +615,45 @@ if ($hasMarkerStart -and -not $managedMatch.Success) {
   throw 'cordis.patch.yml contains an incomplete managed block (missing end marker); refusing to modify it'
 }
 $existingBlock = if ($managedMatch.Success) { $managedMatch.Value -replace "`r`n", "`n" } else { '' }
+if ($quick) {
+  if ($Force -or $workspaceRoots.Count -ne 1 -or $outputRoots.Count -or $inputRoots.Count -or $AllowWorkspaceCreation) {
+    throw 'Quick install requires exactly one existing project and no additional grants.'
+  }
+  $dshRoot = Split-Path -Parent (Split-Path -Parent $ProfileDir)
+  if ((Test-PathWithinOrEqual $workspaceRoots[0] $dshRoot) -or (Test-PathWithinOrEqual $dshRoot $workspaceRoots[0])) {
+    throw 'Project and DSH home must be separate directories.'
+  }
+  $skillRoot = Join-Path $dshRoot 'skills'
+  foreach ($target in @($patchPath,$pluginDest,$preflightFile,$endpointFile,(Join-Path $DataDir 'token'),$skillRoot)) {
+    while (!(Test-Path -LiteralPath $target)) { $target = Split-Path -Parent $target }
+    Assert-NoReparseComponents $target 'installation'
+  }
+  $outside = [regex]::Replace($patchText,$managedPattern,'')
+  $body = [regex]::Replace($outside,'(?m)^\s*#.*$','').Trim()
+  if ($body -and $body -ne '[]' -and $body -notmatch '^-\s') {
+    throw 'PROFILE_FORMAT. Expected a desktop patch list. Review the profile before changing it.'
+  }
+  if ($outside -match '(?m)^\s*(?:-\s*)?(?:id|name):[^\r\n]*dsh-dot-bridge') { throw 'An unmanaged bridge is already configured.' }
+  if ($existingBlock) {
+    if ($existingBlock -cnotmatch "(?m)^        sessionScopeId: '([a-f0-9]{32})'$") {
+      throw 'EXISTING_INSTALL. Preserve the existing authorizations and history policy. See docs/INSTALL.md.'
+    }
+    $scopeId = $Matches[1]
+  } else {
+    $scopeId = [guid]::NewGuid().ToString('N')
+    if (Test-Path -LiteralPath $DataDir) {
+      $priorFiles = @(Get-ChildItem -LiteralPath $DataDir -Force | Where-Object Name -ne 'acl-preflight.json')
+      if ($priorFiles.Count) { throw 'EXISTING_DATA. Preserve prior bridge state and check docs/INSTALL.md.' }
+    }
+  }
+} elseif ($existingBlock -match 'sessionScopeId:') {
+  throw 'Use quick-install.ps1 for this scoped installation. Refusing to remove history protection.'
+}
+$desiredBlock = New-ManagedPatchBlock -WorkspaceRoots $workspaceRoots -OutputRoots $outputRoots -InputRoots $inputRoots -DenySessionIds $denySessionIds -DenyTitles $denyTitles -CreateWorkspace ([bool]$AllowWorkspaceCreation)
 $desiredNorm = $desiredBlock -replace "`r`n", "`n"
 $blockState = if (-not $hasMarkerStart) {
   'append'
-} elseif ($existingBlock.Trim() -eq $desiredNorm.Trim()) {
+} elseif ($existingBlock.Trim() -ceq $desiredNorm.Trim()) {
   'unchanged'
 } else {
   'replace'
@@ -603,6 +676,10 @@ $pluginState = if (-not $destExists) {
   'differs'
 }
 
+if ($quick) {
+  if ($blockState -eq 'replace' -or $pluginState -eq 'differs') { throw 'EXISTING_INSTALL. Refusing to change the current project, policy or plugin.' }
+  Write-Host "Project $($workspaceRoots[0]) | new bridge sessions only | plugin $pluginState | profile $blockState"
+} else {
 Write-Section 'plan'
 Write-Host "ACL preflight : $(if ($Activate) { 'stage data dir -> harden -> verify -> write acl-preflight.json BEFORE live changes' } else { 'would run BEFORE live changes (dry run does not touch data dir)' })"
 Write-Host "plugin file   : $(if ($pluginState -eq 'copy') { 'copy (new)' } elseif ($pluginState -eq 'unchanged') { 'unchanged (identical)' } elseif ($pluginState -eq 'overwrite') { 'overwrite (-Force; old file backed up)' } else { 'DIFFERS -> would refuse without -Force' })"
@@ -619,6 +696,8 @@ Write-Host "source version: $(if ($sourceBridgeVersion -ne '') { $sourceBridgeVe
 Write-Host "version probe : /v1/status expects bridge=dsh-dot-bridge, controlProtocol>=$ExpectedControlProtocol, controlEnabled=true$(if ($ExpectedBridgeVersion -ne '') { ", bridgeVersion=$ExpectedBridgeVersion" } else { '' })$(if ($sourceBridgeVersion -ne '') { "; running module should report source bridgeVersion=$sourceBridgeVersion" } else { '' })"
 Write-Host 'exit codes    : 0 active+source version verified; 10 endpoint not yet active/restart required; 11 version probe failed (explicit expected mismatch/control); 12 installed files changed but running module still reports another version -> restart required; not effective yet'
 
+}
+if (!$Activate -and $quick) { Write-Host 'PREFLIGHT ONLY. No files changed.'; exit 0 }
 if (-not $Activate) {
   Write-Section 'dry run only'
   Write-Host 'No files were changed (data dir was not created/modified, no token was created).'
@@ -630,88 +709,116 @@ if ($pluginState -eq 'differs') {
   throw "existing plugin file differs from workspace copy: $pluginDest (re-run with -Force to overwrite and back up the old file)"
 }
 
-# 关键顺序：先完成数据目录 ACL 预检（失败即 throw，绝不改 live 配置），再复制插件/改 patch。
-Write-Section 'stage + validate data dir ACL (before any live config change)'
-$preflightResult = Invoke-DataDirAclPreflight
+# Publish the patch last so a live watcher can only see a complete installation.
+$patchWritten = $false
+$pluginWritten = $false
+$skillWritten = $false
+$pluginBackup = $null
+$backupPath = $null
+$transaction = [guid]::NewGuid().ToString('N')
+$stagedPatch = "$patchPath.tmp-$transaction"
+$stagedPlugin = "$pluginDest.tmp-$transaction"
 
-Write-Section 'applying live profile changes'
-
-if ($blockState -eq 'append' -or $blockState -eq 'replace') {
-  $backupPath = New-BackupPath -Path $patchPath -Label 'before-dot-bridge'
-  Copy-Item -LiteralPath $patchPath -Destination $backupPath -Force
-  Write-Host "patch backup -> $backupPath"
-  if ($blockState -eq 'append') {
-    $newText = $patchText.TrimEnd() + "`n`n" + $desiredBlock + "`n"
-    [System.IO.File]::WriteAllText($patchPath, $newText, $utf8NoBom)
-    Write-Host "appended managed insert block + config to $patchPath"
+function Undo-BridgeInstall {
+  if ($patchWritten) {
+    if ([IO.File]::ReadAllText($patchPath) -cne $newText) {
+      throw "ROLLBACK_CONFLICT. Profile changed concurrently. Preserve installed files and review $backupPath."
+    }
+    [IO.File]::Copy($backupPath, $stagedPatch)
+    [IO.File]::Replace($stagedPatch, $patchPath, "$patchPath.failed-$transaction")
+    if ($quick -and $blockState -eq 'append' -and [IO.File]::Exists($endpointFile)) {
+      # Prevent clients from discovering a failed first install while the module is still loaded.
+      [IO.File]::Move($endpointFile, "$endpointFile.failed-$transaction")
+    }
+  }
+  if ($pluginWritten) {
+    if ((Get-FileHash -LiteralPath $pluginDest).Hash -ne $installedPluginHash) {
+      throw 'ROLLBACK_CONFLICT. Installed plugin changed concurrently.'
+    }
+    if ($pluginBackup) {
+      [IO.File]::Copy($pluginBackup, $stagedPlugin)
+      [IO.File]::Replace($stagedPlugin, $pluginDest, "$pluginDest.failed-$transaction")
+    } else {
+      [IO.File]::Delete($pluginDest)
+    }
+  }
+  if ($skillWritten) {
+    # Preserve any concurrent edits outside the active Skill directory.
+    [IO.Directory]::Move((Join-Path $skillRoot 'dsh-dot-bridge'), (Join-Path $skillRoot ".dsh-dot-bridge.failed-$transaction"))
+  }
+  if ($patchWritten -or $pluginWritten -or $skillWritten) {
+    Write-Warning 'ROLLED BACK this invocation. Backups and protected runtime data retained. A loaded module may remain until Desktop reloads.'
   } else {
-    $newText = $patchText.Substring(0, $managedMatch.Index) + $desiredBlock + $patchText.Substring($managedMatch.Index + $managedMatch.Length)
-    [System.IO.File]::WriteAllText($patchPath, $newText, $utf8NoBom)
-    Write-Host "replaced managed block/config in $patchPath (upgrade)"
+    Write-Host 'No deployment changes to undo.'
   }
-} else {
-  Write-Host 'managed block + config already identical; cordis.patch.yml left unchanged'
 }
 
-New-Item -ItemType Directory -Force -Path $pluginDir | Out-Null
-if ($pluginState -eq 'copy') {
-  Copy-Item -LiteralPath $sourcePlugin -Destination $pluginDest -Force
-  Write-Host "copied plugin -> $pluginDest"
-} elseif ($pluginState -eq 'unchanged') {
-  Write-Host 'plugin file already identical; left unchanged'
-} else {
-  $pluginBackup = New-BackupPath -Path $pluginDest -Label 'before-dot-bridge'
-  Copy-Item -LiteralPath $pluginDest -Destination $pluginBackup -Force
-  Write-Host "plugin backup -> $pluginBackup"
-  Copy-Item -LiteralPath $sourcePlugin -Destination $pluginDest -Force
-  Write-Host "overwrote plugin (-Force) -> $pluginDest"
-}
-
-Write-Section 'waiting for live activation (no restart performed)'
-$deadline = (Get-Date).AddSeconds($WaitSeconds)
-$endpointReady = $false
-while ((Get-Date) -lt $deadline) {
-  if (Test-Path -LiteralPath $endpointFile -PathType Leaf) {
-    $endpointReady = $true
-    break
+try {
+  $preflightResult = Invoke-DataDirAclPreflight
+  if ($quick) {
+    $skillReply = Invoke-LocalSkillInstall
+    $skillWritten = $skillReply.changed
+    if ($skillReply.version -cne $sourceBridgeVersion) { throw 'Package mismatch between plugin and Skill.' }
   }
-  Start-Sleep -Milliseconds 500
-}
 
-if (-not $endpointReady) {
-  Write-Host "NOT YET ACTIVE: $endpointFile did not appear within $WaitSeconds s."
-  Write-Host 'The desktop profile has patchReload=live, but the running desktop host may not have reloaded the patch.'
-  Write-Host "ACL preflight was already verified; token creation/startup is gated by it. Preflight: $($preflightResult.PreflightFile)"
-  Write-Host 'Nothing was restarted or stopped. Options for the owner:'
-  Write-Host '  1) Check that the desktop DSH window is still running and healthy; wait a little and re-check the endpoint file.'
-  Write-Host '  2) Roll back with scripts\rollback.ps1 if the live change should be withdrawn.'
-  Write-Host '  3) Only with explicit owner approval, manually reload/restart the desktop app at a safe time (never kill a running translation).'
-  exit 10
-}
+  if ($pluginState -ne 'unchanged') {
+    [void][IO.Directory]::CreateDirectory($pluginDir)
+    [IO.File]::Copy($sourcePlugin, $stagedPlugin)
+    $installedPluginHash = (Get-FileHash -LiteralPath $stagedPlugin).Hash
+    if ($pluginState -eq 'copy') {
+      [IO.File]::Move($stagedPlugin, $pluginDest)
+    } else {
+      $pluginBackup = New-BackupPath -Path $pluginDest -Label 'before-dot-bridge'
+      [IO.File]::Replace($stagedPlugin, $pluginDest, $pluginBackup)
+    }
+    $pluginWritten = $true
+  }
 
-Write-Section 'read-only version probe (loopback /v1/status)'
-$probe = Invoke-BridgeVersionProbe -EndpointFilePath $endpointFile -DataDirectory $DataDir -ExpectedControlProtocolValue $ExpectedControlProtocol -ExpectedBridgeVersionValue $ExpectedBridgeVersion
-if ($probe.Ok -ne $true) {
-  Write-Host "VERSION PROBE FAILED: reason=$($probe.Reason); endpoint=$endpointFile"
-  Write-Host "observed: bridge=$($probe.Bridge); bridgeVersion=$($probe.BridgeVersion); controlProtocol=$($probe.ControlProtocol); controlEnabled=$($probe.ControlEnabled)"
-  Write-Host "expected: bridge=dsh-dot-bridge; controlProtocol>=$ExpectedControlProtocol; controlEnabled=true"
-  Write-Host 'Endpoint exists, but it may belong to an older/stale plugin instance that has not reloaded, or auth/ACL may still be propagating.'
-  Write-Host 'No restart/rollback was performed. Owner options: inspect desktop DSH health; re-run the probe after reload; or roll back with scripts\rollback.ps1.'
+  if ($blockState -ne 'unchanged') {
+    if ($blockState -eq 'append') {
+      $prefix = if ($quick -and $body -eq '[]') { $patchText -replace '(?m)^[ \t]*\[\][ \t]*\r?$','' } else { $patchText }
+      $newText = $prefix + "`n" + $desiredBlock + "`n"
+    } else {
+      $newText = $patchText.Substring(0, $managedMatch.Index) + $desiredBlock + $patchText.Substring($managedMatch.Index + $managedMatch.Length)
+    }
+    $backupPath = New-BackupPath -Path $patchPath -Label 'before-dot-bridge'
+    [IO.File]::WriteAllText($stagedPatch, $newText, $utf8NoBom)
+    if ([IO.File]::ReadAllText($patchPath) -cne $patchText) { throw 'Desktop profile changed during installation.' }
+    [IO.File]::Replace($stagedPatch, $patchPath, $backupPath)
+    $patchWritten = $true
+    Write-Host "Backup $backupPath"
+  }
+
+  $deadline = [Diagnostics.Stopwatch]::StartNew()
+  while (!(Test-Path -LiteralPath $endpointFile -PathType Leaf)) {
+    if ($deadline.Elapsed.TotalSeconds -ge $WaitSeconds) {
+      Write-Host 'DEPLOYED / NOT YET ACTIVE. Start or safely reload DSH Desktop, then run the same command once.'
+      exit 10
+    }
+    Start-Sleep -Milliseconds 100
+  }
+  $probe = Invoke-BridgeVersionProbe -EndpointFilePath $endpointFile -DataDirectory $DataDir -ExpectedControlProtocolValue $ExpectedControlProtocol -ExpectedBridgeVersionValue $ExpectedBridgeVersion
+} catch {
+  Undo-BridgeInstall
+  throw
+} finally {
+  foreach ($tmp in @($stagedPatch,$stagedPlugin)) {
+    if ([IO.File]::Exists($tmp)) { [IO.File]::Delete($tmp) }
+  }
+}
+if (!$probe.Ok) {
+  Write-Host "VERSION PROBE FAILED: reason=$($probe.Reason)"
+  if ($quick) { Undo-BridgeInstall } else { Write-Host 'No restart/rollback was performed.' }
   exit 11
 }
-if ($sourceBridgeVersion -ne '' -and [string]$probe.BridgeVersion -ne $sourceBridgeVersion) {
+if ($sourceBridgeVersion -and $probe.BridgeVersion -cne $sourceBridgeVersion) {
   Write-Host "RESTART REQUIRED / NOT EFFECTIVE YET: installed files are source bridgeVersion=$sourceBridgeVersion, but the currently running module reports bridgeVersion=$($probe.BridgeVersion)."
-  Write-Host 'Writing/copying the plugin file and patch block does NOT hot-reload the already-loaded module in this environment; the old module is still serving the bridge.'
-  Write-Host 'This is a live field regression: do not treat installation file writes as active. No restart/rollback was performed by this installer.'
-  Write-Host 'Safe owner procedure:'
-  Write-Host '  1) Confirm no active task/translation needs the old module and pick a safe time.'
-  Write-Host '  2) Explicitly restart the desktop DSH host yourself (the installer never kills/restarts/stops DSH).'
-  Write-Host '  3) Re-run install.ps1 -Activate with the same arguments (read-only probe; no files should change) and confirm ACTIVE + VERSION VERIFIED with the source version.'
-  Write-Host '  4) If the new module is unhealthy, run scripts\rollback.ps1; rollback restores files/removes the endpoint, but the loaded module may remain until the next explicit DSH restart/reload. Clients fail closed once endpoint.json is absent.'
-  Write-Host '  5) Same-version module changes are not distinguishable by /v1/status; bump BRIDGE_VERSION for every rollout and treat a version change as restart-required.'
+  Write-Host 'No restart/rollback was performed. Reload Desktop when safe, then run the same command once.'
   exit 12
 }
-Write-Host "ACTIVE + VERSION VERIFIED: bridgeVersion=$($probe.BridgeVersion); controlProtocol=$($probe.ControlProtocol); controlEnabled=$($probe.ControlEnabled)"
-Write-Host "endpoint -> $endpointFile"
-Write-Host 'Next: run your explicit owner-approved live acceptance process; no restart was performed by this installer.'
+if ($quick) {
+  Write-Host "LOCAL_READY $sourceBridgeVersion | Skill + client installed | no session or prompt sent"
+} else {
+  Write-Host "ACTIVE + VERSION VERIFIED: bridgeVersion=$($probe.BridgeVersion); controlProtocol=$($probe.ControlProtocol); controlEnabled=$($probe.ControlEnabled)"
+}
 exit 0

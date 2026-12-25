@@ -18,7 +18,7 @@
  *     inputFiles 只读显式授权根内的声明文档；artifact 只做定向 lstat/realpath/stat/有界哈希。
  *   - 目标解析只接受【完整 sessionId】或【与标题完全相等】；子串/模糊/多候选一律拒绝，绝不猜。
  *   - 发布代码的默认 deny 名单为空（DEFAULT_DENY_SESSION_IDS = []，不含任何 owner 会话/环境专属 ID）；
- *     真实本地部署必须在独立本地配置里设置 config.denySessionIds / denyTitles；
+ *     快速安装仅授权本次安装新建的会话。手动配置可用 denySessionIds / denyTitles 保护特定会话。
  *     任何目标操作命中该名单都返回 403 TARGET_DENIED。
  *   - send / request (0.6):
  *       * 普通 mode="send" 目标必须空闲（running=false 且事件流最后回合边界不是 turn/start），否则 409 SESSION_BUSY；
@@ -106,10 +106,7 @@ export const name = 'dsh-dot-bridge'
 const BRIDGE_ID = 'dsh-dot-bridge'
 const PROTOCOL_VERSION = 1
 
-/**
- * 默认 deny 名单为空：发布代码不含任何用户/会话专属 ID。真实本机部署若需保护特定会话，
- * 必须通过本机 config 的 denySessionIds 显式配置（不由插件代码硬编码、不随发行包分发）。
- */
+// Explicit exclusions remain independent of the quick install's create receipts.
 const DEFAULT_DENY_SESSION_IDS = []
 
 // Finite transport limit only (not a logical task/concurrency cap). Sized for 64 MiB of raw
@@ -135,7 +132,7 @@ const ALLOWED_ACTIONS = new Set([
 ])
 
 /** Bridge release/version marker used by read-only status/doctor and install/upgrade version probes. */
-const BRIDGE_VERSION = '0.8.2-staged'
+const BRIDGE_VERSION = '0.8.3-staged'
 const CONTROL_PROTOCOL_VERSION = 1
 const DISPATCH_PROTOCOL_VERSION = 1
 const MODEL_PROTOCOL_VERSION = 1
@@ -439,6 +436,9 @@ function resolveConfig(raw) {
     ?? str(process.env.DSH_DOT_BRIDGE_DIR)
     ?? join(dshHome, 'data', 'dot-dsh-bridge')
 
+  if (input.sessionScopeId !== undefined && (typeof input.sessionScopeId !== 'string' || !/^[a-f0-9]{32}$/.test(input.sessionScopeId))) {
+    throw new Error('invalid sessionScopeId, refusing to open a bridge with an ambiguous history policy')
+  }
   const denySessionIds = Array.isArray(input.denySessionIds)
     ? input.denySessionIds.filter((x) => typeof x === 'string' && x.trim() !== '').map((x) => x.trim())
     : DEFAULT_DENY_SESSION_IDS
@@ -485,6 +485,7 @@ function resolveConfig(raw) {
 
   return {
     dataDir,
+    sessionScopeId: input.sessionScopeId ?? null,
     denySessionIds,
     denyTitles,
     waitDefault,
@@ -2814,6 +2815,7 @@ function normalizeCreateRecord(input) {
     updatedAt: typeof input?.updatedAt === 'string' ? input.updatedAt : nowIso(),
     settledAt: typeof input?.settledAt === 'string' ? input.settledAt : null,
     // Additive 0.8 reconciliation fields (old plugins normalize these away; v1/state set unchanged).
+    sessionScopeId: typeof input?.sessionScopeId === 'string' ? input.sessionScopeId : null,
     intendedSessionId: normalizeCreateSessionIdValue(input?.intendedSessionId),
     nativeCreateAttempts: Number.isInteger(input?.nativeCreateAttempts) ? Math.min(Math.max(input.nativeCreateAttempts, 0), CREATE_MAX_NATIVE_ATTEMPTS) : 0,
     nativeCreateStartedAt: isoSafe(input?.nativeCreateStartedAt),
@@ -2841,6 +2843,15 @@ function normalizeCreateRecord(input) {
 function createCreateStore(state) {
   const file = join(state.cfg.dataDir, CREATE_STORE_FILE)
   const records = new Map()
+  const authorized = new Set()
+  function indexScope() {
+    authorized.clear()
+    if (!state.cfg.sessionScopeId) return
+    for (const record of records.values()) {
+      if (record.sessionScopeId === state.cfg.sessionScopeId && record.state === 'created'
+          && record.sessionId && record.intendedSessionId === record.sessionId) authorized.add(record.sessionId)
+    }
+  }
   let corrupt = false
 
   if (existsSync(file)) {
@@ -2866,11 +2877,13 @@ function createCreateStore(state) {
       audit(state, { action: 'create_store', outcome: 'corrupt_fail_closed', errorCode: error?.code ?? 'STORE_CORRUPT' })
     }
   }
+  indexScope()
 
   function prune() {
     const now = Date.now()
     for (const [id, record] of [...records.entries()]) {
-      if (record.state === 'pending_create') continue
+      // Scoped create receipts grant access across restarts, beyond the ordinary replay TTL.
+      if (record.state === 'pending_create' || (record.state === 'created' && record.sessionScopeId)) continue
       const updated = Date.parse(record.updatedAt)
       if (Number.isFinite(updated) && now - updated > SETTLED_TTL_MS) records.delete(id)
     }
@@ -2884,6 +2897,7 @@ function createCreateStore(state) {
     for (const [id, record] of records.entries()) requests[id] = normalizeCreateRecord(record)
     try {
       atomicWriteJson(file, { version: CREATE_STORE_VERSION, requests })
+      indexScope()
     } catch (error) {
       throw new BridgeError(503, 'CREATE_STORE_UNAVAILABLE', `cannot persist create state: ${error?.code ?? 'write_failed'}`)
     }
@@ -2894,6 +2908,7 @@ function createCreateStore(state) {
     get count() { return records.size },
     get(id) { return records.get(id) },
     all() { return [...records.values()].map((record) => normalizeCreateRecord(record)) },
+    authorizes(id) { return !corrupt && authorized.has(id) },
     put(record) { records.set(record.requestId, normalizeCreateRecord(record)) },
     delete(id) { records.delete(id) },
     persist,
@@ -4471,6 +4486,72 @@ function createHeartbeatStore(state) {
  *
  * @param {{ controller: object, cfg: ReturnType<typeof resolveConfig>, getWorkspaceChanges?: Function, getWorkspaceRegistry?: Function, getFileUploads?: Function, getLlm?: Function, subscribeSessionEvents?: Function }} deps
  */
+// A paged history response can omit the turn that owns a request. Use a single passive cut,
+// including non-message events, and release the native lease even on cancellation or bad data.
+async function inspectObservation(query, sessionId, signal = AbortSignal.timeout(INSPECT_TIMEOUT_MS)) {
+  let lease
+  try {
+    lease = await query.observeSession(sessionId, { signal, projectionMode: 'none' })
+  } catch (error) {
+    signal.throwIfAborted()
+    if (error?.code === 'SESSION_QUERY_SESSION_NOT_FOUND') {
+      throw Object.assign(new Error('session not found'), { code: 'session/not-found' })
+    }
+    // Only a typed absence permits create. Do not pass provider text to legacy not-found matching.
+    throw new Error('session observation failed', { cause: error })
+  }
+  try {
+    signal.throwIfAborted()
+    const { header, events, cursor, inheritedEventCount } = lease
+    if (header?.id !== sessionId || !Array.isArray(events) || cursor !== events.length - 1
+        || !Number.isSafeInteger(inheritedEventCount) || inheritedEventCount < 0 || inheritedEventCount > events.length) {
+      throw new Error('invalid session observation')
+    }
+    for (let i = 0; i < events.length; i++) {
+      if (events[i]?.seq !== i || typeof events[i].type !== 'string') throw new Error('incomplete session observation')
+    }
+    return { meta: header, inheritedEventCount, events }
+  } finally {
+    lease[Symbol.dispose]()
+  }
+}
+
+// Cordis may mount the model service after the session controller. Resolve optional services
+// per operation, preserving native receivers and never substituting another API on a failed read.
+function desktopController(host) {
+  const native = host.sessionController
+  function service(name) {
+    try { return host.get?.(name) } catch { return undefined }
+  }
+  const controller = {
+    get agents() { return native.agents },
+    get inspect() {
+      if (typeof native.inspect === 'function') return native.inspect.bind(native)
+      const query = service('sessionQuery')
+      if (typeof query?.observeSession === 'function') return inspectObservation.bind(null, query)
+    },
+    get modelCatalog() {
+      if (typeof native.modelCatalog === 'function') return native.modelCatalog.bind(native)
+      const models = service('modelController')
+      if (typeof models?.catalog === 'function') return models.catalog.bind(models)
+    },
+    get inspectionApi() {
+      return typeof native.inspect === 'function' ? 'sessionController.inspect'
+        : this.inspect ? 'sessionQuery.observeSession' : null
+    },
+    get catalogApi() {
+      return typeof native.modelCatalog === 'function' ? 'sessionController.modelCatalog'
+        : this.modelCatalog ? 'modelController.catalog' : null
+    },
+  }
+  for (const key of ['create', 'rename', 'resolveAgent', 'list', 'prompt', 'cancel', 'updateQueue']) {
+    Object.defineProperty(controller, key, {
+      get: () => typeof native[key] === 'function' ? native[key].bind(native) : undefined,
+    })
+  }
+  return controller
+}
+
 function createBridge({ controller, cfg, getWorkspaceChanges, getWorkspaceRegistry, getFileUploads, getLlm, subscribeSessionEvents }) {
   const state = { cfg, auditEnabled: false, realDir: '' }
   let server
@@ -4519,6 +4600,16 @@ function createBridge({ controller, cfg, getWorkspaceChanges, getWorkspaceRegist
   let hostLabel = cfg.hostLabel
   let startError = null
   function hostSnapshot() { return { hostId, hostLabel } }
+
+  // A matching directory, title, timestamp or old bridge record does not grant access.
+  function inSessionScope(sessionId) {
+    if (!cfg.sessionScopeId) return true
+    return createStore?.authorizes(sessionId) === true
+  }
+
+  function requireSessionScope(sessionId) {
+    if (!inSessionScope(sessionId)) throw new BridgeError(403, 'TARGET_DENIED', 'only sessions created by this installation are authorized')
+  }
 
   function serviceFrom(getter) {
     try {
@@ -4749,12 +4840,16 @@ function createBridge({ controller, cfg, getWorkspaceChanges, getWorkspaceRegist
   // Native model catalog / session-local model selection / readback
   // -------------------------------------------------------------------------
 
+  function selectionApi() {
+    if (typeof controller.resolveAgent !== 'function') return null
+    if (typeof controller.agents?.selectForNextRequest === 'function') return 'agents.selectForNextRequest'
+    if (controller.inspectionApi === 'sessionQuery.observeSession'
+        && typeof controller.agents?.serializeImageAdmission === 'function') return 'agent.model.select'
+    return null
+  }
+
   function modelCapabilitySupported() {
-    return controller !== null && typeof controller === 'object'
-      && typeof controller.modelCatalog === 'function'
-      && typeof controller.resolveAgent === 'function'
-      && controller.agents !== null && typeof controller.agents === 'object'
-      && typeof controller.agents.selectForNextRequest === 'function'
+    return typeof controller.modelCatalog === 'function' && selectionApi() !== null
   }
 
   /** Read the native model catalog; only provider/model/displayName/capability metadata, never base URLs or credentials. */
@@ -4889,8 +4984,7 @@ function createBridge({ controller, cfg, getWorkspaceChanges, getWorkspaceRegist
   }
 
   function assertSessionLocalModelSelectionSupported() {
-    if (typeof controller.resolveAgent !== 'function' || controller.agents === null || typeof controller.agents !== 'object'
-      || typeof controller.agents.selectForNextRequest !== 'function') {
+    if (selectionApi() === null) {
       throw new BridgeError(501, 'MODEL_SELECTION_UNSUPPORTED', 'host does not expose session-local native model selection; refusing to mutate the global default')
     }
   }
@@ -4925,8 +5019,19 @@ function createBridge({ controller, cfg, getWorkspaceChanges, getWorkspaceRegist
     if (agent === null || typeof agent !== 'object' || agent.session === undefined) {
       throw new BridgeError(502, 'MODEL_SELECTION_FAILED', 'native session agent is unavailable for model selection', { sessionId, reason: 'AGENT_UNAVAILABLE' })
     }
+    const api = selectionApi()
+    if (!api || (api === 'agent.model.select' && (agent.id !== sessionId || agent.session?.header?.id !== sessionId
+        || typeof agent.model?.select !== 'function'))) {
+      throw new BridgeError(501, 'MODEL_SELECTION_UNSUPPORTED', 'resolved agent lacks a matching session-local model selector')
+    }
+    const deadline = AbortSignal.timeout(selectionTimeoutMs)
     try {
-      const applied = controller.agents.selectForNextRequest(agent, selection)
+      const applied = api === 'agents.selectForNextRequest'
+        ? controller.agents.selectForNextRequest(agent, selection)
+        : controller.agents.serializeImageAdmission(agent, async () => {
+          deadline.throwIfAborted()
+          agent.model.select(selection)
+        })
       if (applied !== null && typeof applied === 'object' && typeof applied.then === 'function') {
         await withTimeout(applied, selectionTimeoutMs, 'MODEL_SELECTION_TIMEOUT')
       }
@@ -6309,6 +6414,9 @@ function createBridge({ controller, cfg, getWorkspaceChanges, getWorkspaceRegist
   }
 
   async function commitCommittedCreate(recordInput, { sessionId, agentPreset = null, reconciliation = null, attachFailed = false, cwd = null, workspaceId = null } = {}) {
+    if (cfg.sessionScopeId && (recordInput.sessionScopeId !== cfg.sessionScopeId || sessionId !== recordInput.intendedSessionId)) {
+      throw new BridgeError(409, 'CREATE_ID_CONFLICT', 'cannot bind a different native session in this installation')
+    }
     const phases = initialPhasesForCommit(recordInput, { attachFailed })
     const committedAt = nowIso()
     const record = normalizeCreateRecord({
@@ -6847,7 +6955,7 @@ function createBridge({ controller, cfg, getWorkspaceChanges, getWorkspaceRegist
         workspaceId: workspace.id,
         path: workspace.path,
         title: workspace.title,
-        sessionIds: Array.isArray(workspace.sessionIds) ? [...workspace.sessionIds] : [],
+        sessionIds: Array.isArray(workspace.sessionIds) ? workspace.sessionIds.filter(inSessionScope) : [],
         createdAt: workspace.createdAt ?? null,
         updatedAt: workspace.updatedAt ?? null,
         authorized: true,
@@ -6894,6 +7002,9 @@ function createBridge({ controller, cfg, getWorkspaceChanges, getWorkspaceRegist
     })()
     if (!contractResult.ok) throw contractResult.error
     const confirmedSessionId = contractResult.value
+    if (cfg.sessionScopeId && confirmedSessionId !== null) {
+      throw new BridgeError(403, 'TARGET_DENIED', 'this installation cannot adopt other sessions')
+    }
 
     const workspaceIdRaw = typeof payload.workspaceId === 'string' ? payload.workspaceId.trim() : ''
     const cwdRaw = typeof payload.cwd === 'string' ? payload.cwd.trim() : ''
@@ -6979,6 +7090,9 @@ function createBridge({ controller, cfg, getWorkspaceChanges, getWorkspaceRegist
     try {
       const existing = createStore.get(requestId)
       if (existing !== undefined) {
+        if (cfg.sessionScopeId && existing.sessionScopeId !== cfg.sessionScopeId) {
+          throw new BridgeError(403, 'TARGET_DENIED', 'create belongs to another installation')
+        }
         if (existing.payloadHash !== payloadHash) {
           throw new BridgeError(409, 'CREATE_REQUEST_ID_CONFLICT', 'requestId was already used for a different create payload', { requestId })
         }
@@ -7075,6 +7189,7 @@ function createBridge({ controller, cfg, getWorkspaceChanges, getWorkspaceRegist
       const startedAt = nowIso()
       let pending = normalizeCreateRecord({
         requestId,
+        sessionScopeId: cfg.sessionScopeId,
         payloadHash,
         state: 'pending_create',
         sessionId: null,
@@ -9139,7 +9254,7 @@ function createBridge({ controller, cfg, getWorkspaceChanges, getWorkspaceRegist
     if (record === undefined && admission === undefined && !knownClaim) {
       throw new BridgeError(404, 'CONTROL_OPERATION_NOT_FOUND', 'no stored runtime-control operation with this requestId')
     }
-    if (record !== undefined && cfg.denySessionIds.includes(record.sessionId)) {
+    if (record !== undefined && (!inSessionScope(record.sessionId) || cfg.denySessionIds.includes(record.sessionId))) {
       throw new BridgeError(403, 'TARGET_DENIED', 'target session is denied by policy')
     }
     if (payload.afterSeq !== undefined) {
@@ -9443,7 +9558,7 @@ function createBridge({ controller, cfg, getWorkspaceChanges, getWorkspaceRegist
         boundCwd = resolved.session.cwd ?? null
         boundOrigin = resolved.session.origin ?? null
       }
-      if (cfg.denySessionIds.includes(controlRecord.sessionId)) {
+      if (!inSessionScope(controlRecord.sessionId) || cfg.denySessionIds.includes(controlRecord.sessionId)) {
         throw new BridgeError(403, 'TARGET_DENIED', 'target session is on the bridge deny list', { sessionId: controlRecord.sessionId, replayed: true })
       }
       if (boundOrigin === 'subagent') {
@@ -9528,7 +9643,7 @@ function createBridge({ controller, cfg, getWorkspaceChanges, getWorkspaceRegist
       sessionId = admissionNow.sessionId
       session = { sessionId, cwd: admissionNow.sessionCwd, origin: admissionNow.origin }
       try {
-        if (cfg.denySessionIds.includes(sessionId)) {
+        if (!inSessionScope(sessionId) || cfg.denySessionIds.includes(sessionId)) {
           throw new BridgeError(403, 'TARGET_DENIED', 'target session is on the bridge deny list', { sessionId })
         }
         if (admissionNow.origin === 'subagent') {
@@ -9747,6 +9862,10 @@ function createBridge({ controller, cfg, getWorkspaceChanges, getWorkspaceRegist
   async function resolveTarget(rawTarget) {
     const summaries = await listAll(controller)
     const resolved = resolveExact(summaries, rawTarget)
+    requireSessionScope(resolved.session.sessionId)
+    if (cfg.sessionScopeId && !buildArtifactRoots(cfg, resolved.session.cwd).cwdAuthorized) {
+      throw new BridgeError(403, 'TARGET_DENIED', 'target is outside the authorized project')
+    }
     assertNotDenied(cfg, resolved.session)
     return resolved
   }
@@ -9868,6 +9987,7 @@ function createBridge({ controller, cfg, getWorkspaceChanges, getWorkspaceRegist
   }
 
   async function resolveAdminSession(sessionId) {
+    requireSessionScope(sessionId)
     let summaries
     try {
       summaries = await listAll(controller)
@@ -10318,7 +10438,7 @@ function createBridge({ controller, cfg, getWorkspaceChanges, getWorkspaceRegist
   }
 
   async function handleList(payload) {
-    const summaries = await listAll(controller)
+    const summaries = (await listAll(controller)).filter(session => inSessionScope(session.sessionId))
     const includeBlank = payload.includeBlank === true
     const archivedView = archivedSnapshot()
     const archivedOnly = payload.archivedOnly === true
@@ -10425,6 +10545,7 @@ function createBridge({ controller, cfg, getWorkspaceChanges, getWorkspaceRegist
     if (record === undefined) {
       throw new BridgeError(404, 'REQUEST_NOT_FOUND', 'no stored request with this requestId')
     }
+    requireSessionScope(record.sessionId)
     const reply = record.replySeq === null || record.replySeq === undefined ? '' : await reconstructReply(controller, record)
     const modelNative = await modelReadbackFor(record.sessionId)
     let artifactBundle
@@ -11165,9 +11286,7 @@ function createBridge({ controller, cfg, getWorkspaceChanges, getWorkspaceRegist
     const effectiveDefault = pluginConfigured
       ? (pluginDefault.valid === true ? pluginDefault.resolved : null)
       : (nativeDefault !== null ? { ...nativeDefault } : null)
-    const sessionSwitchSupported = typeof controller.resolveAgent === 'function'
-      && controller.agents !== null && typeof controller.agents === 'object'
-      && typeof controller.agents.selectForNextRequest === 'function'
+    const sessionSwitchSupported = selectionApi() !== null
     const modelCount = catalog.groups.reduce((sum, group) => sum + group.models.length, 0)
     audit(state, { action: 'models', outcome: 'ok', count: modelCount })
     return {
@@ -11536,7 +11655,7 @@ function createBridge({ controller, cfg, getWorkspaceChanges, getWorkspaceRegist
   }
 
   function completionSessionAllowed(sessionId, session) {
-    if (cfg.denySessionIds.includes(sessionId)) return false
+    if (!inSessionScope(sessionId) || cfg.denySessionIds.includes(sessionId)) return false
     const title = session?.header?.title ?? session?.title
     if (typeof title === 'string' && cfg.denyTitles.includes(title)) return false
     const cwd = session?.header?.cwd ?? session?.cwd
@@ -12313,7 +12432,7 @@ function createBridge({ controller, cfg, getWorkspaceChanges, getWorkspaceRegist
     const agent = exec?.agent
     const session = agent?.session
     const sessionId = typeof session?.id === 'string' ? session.id : (typeof session?.sessionId === 'string' ? session.sessionId : '')
-    if (sessionId === '') throw toolErrorMessage('NO_SESSION_CONTEXT', 'no active DSH agent session context; message_dot is only available inside a bridge-authorized turn')
+    if (sessionId === '' || !inSessionScope(sessionId)) throw toolErrorMessage('NO_SESSION_CONTEXT', 'no active DSH agent session context; message_dot is only available inside a bridge-authorized turn')
     let events
     if (typeof session?.snapshotEvents === 'function') {
       try { events = session.snapshotEvents() } catch { events = undefined }
@@ -12963,6 +13082,15 @@ function createBridge({ controller, cfg, getWorkspaceChanges, getWorkspaceRegist
         controlAdmissionCount: controlAdmissionStore === null ? 0 : controlAdmissionStore.count,
         controlAdmissionStoreCorrupt: controlAdmissionStore === null ? false : controlAdmissionStore.corrupt,
         controlEnabled: controlCapabilities().nativeQueue,
+        localHealth: {
+          sessionScopeId: cfg.sessionScopeId,
+          project: cfg.sessionScopeId ? resolveConfiguredRoots(cfg.allowedWorkspaceRoots)[0] : undefined,
+          inspect: controller.inspectionApi,
+          catalog: controller.catalogApi,
+          selectionRoute: selectionApi(),
+          create: typeof controller.create === 'function' && workspaceRegistryService() !== undefined,
+          stores: [store, createStore, controlStore, controlAdmissionStore].every(s => s && !s.corrupt),
+        },
         controlCapabilities: controlCapabilitySummary(),
         asyncDispatchEnabled: true,
         dispatchProtocol: DISPATCH_PROTOCOL_VERSION,
@@ -13313,8 +13441,8 @@ function createBridge({ controller, cfg, getWorkspaceChanges, getWorkspaceRegist
 export function apply(ctx, rawConfig) {
   const cfg = resolveConfig(rawConfig)
   ctx.inject(['sessionController'], (host) => {
-    const controller = host?.sessionController
-    if (controller === undefined || controller === null) return
+    if (!host?.sessionController) return
+    const controller = desktopController(host)
     host.effect(() => {
       const bridge = createBridge({
         controller,

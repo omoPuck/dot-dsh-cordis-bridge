@@ -1,14 +1,11 @@
 #!/usr/bin/env node
-/**
- * Offline validator for the optional Dot relay adapter planning config. NO network I/O, NO relay client,
- * NO deployment. Rejects anything that looks like an active/real configuration in this stage.
- */
+// Check the disabled test fixture offline. Never contact a relay.
 import { readFileSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
-const DEFAULT_CONFIG = resolve(HERE, '..', 'adapters', 'dot-mcp-relay.example.json')
+const DEFAULT_CONFIG = resolve(HERE, 'disabled-relay.json')
 const EVENT_STATUSES = new Set(['completed', 'aborted', 'failed', 'interrupted', 'ended'])
 const ENV_NAME = /^[A-Z][A-Z0-9_]{2,64}$/
 
@@ -54,7 +51,7 @@ function validate(config) {
 try {
   const args = process.argv.slice(2)
   if (args.includes('--help')) {
-    console.log('Usage: node scripts/relay-config-check.mjs [--config <file>]')
+    console.log('Usage: node test/helpers/relay-config-check.mjs [--config <file>]')
     console.log('Offline validation only. No network, no relay client, no deployment. Accepts only enabled:false placeholder config.')
     process.exit(0)
   }
